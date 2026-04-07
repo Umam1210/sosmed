@@ -6,9 +6,50 @@ const PLATFORM_LABELS: Record<Platform, string> = {
   instagram: "Instagram"
 };
 
+const ACCOUNT_CACHE_TTL_MS = 5 * 60 * 1000;
+const accountCache = new Map<string, { expiresAt: number; value: SocialAccount }>();
+
 function sanitizeInput(value: string | undefined, fallback: string) {
   const cleaned = (value ?? "").replace(/^@/, "").trim();
   return cleaned || fallback;
+}
+
+function buildAccountCacheKey(platform: Platform, rawValue: string, fallback: string) {
+  return `${platform}:${sanitizeInput(rawValue, fallback).toLowerCase()}`;
+}
+
+function readCachedAccount(cacheKey: string) {
+  const entry = accountCache.get(cacheKey);
+
+  if (!entry) {
+    return null;
+  }
+
+  if (entry.expiresAt <= Date.now()) {
+    accountCache.delete(cacheKey);
+    return null;
+  }
+
+  return entry.value;
+}
+
+function writeCachedAccount(cacheKey: string, value: SocialAccount) {
+  accountCache.set(cacheKey, {
+    value,
+    expiresAt: Date.now() + ACCOUNT_CACHE_TTL_MS
+  });
+}
+
+async function withAccountCache(cacheKey: string, loader: () => Promise<SocialAccount>) {
+  const cached = readCachedAccount(cacheKey);
+
+  if (cached) {
+    return cached;
+  }
+
+  const value = await loader();
+  writeCachedAccount(cacheKey, value);
+  return value;
 }
 
 function buildDemoItems(platform: Platform, username: string): ContentItem[] {
@@ -636,145 +677,151 @@ async function getTikTokRapidApiAccount(rawUsername: string): Promise<SocialAcco
 }
 
 export async function getYouTubeAccount(rawChannel: string): Promise<SocialAccount> {
-  try {
-    return await getYouTubeLiveAccount(rawChannel);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : "Unknown YouTube provider error.";
-    return buildDemoAccount("youtube", rawChannel, `Fallback demo aktif. ${message}`);
-  }
+  return withAccountCache(buildAccountCacheKey("youtube", rawChannel, "GoogleDevelopers"), async () => {
+    try {
+      return await getYouTubeLiveAccount(rawChannel);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Unknown YouTube provider error.";
+      return buildDemoAccount("youtube", rawChannel, `Fallback demo aktif. ${message}`);
+    }
+  });
 }
 
 export async function getTikTokAccount(rawUsername: string): Promise<SocialAccount> {
-  const provider = process.env.TIKTOK_PROVIDER?.trim().toLowerCase();
-  const proxyUrl = process.env.TIKTOK_PROXY_URL;
-  const proxyToken = process.env.TIKTOK_PROXY_TOKEN;
+  return withAccountCache(buildAccountCacheKey("tiktok", rawUsername, "tiktok"), async () => {
+    const provider = process.env.TIKTOK_PROVIDER?.trim().toLowerCase();
+    const proxyUrl = process.env.TIKTOK_PROXY_URL;
+    const proxyToken = process.env.TIKTOK_PROXY_TOKEN;
 
-  if (provider === "rapidapi") {
-    try {
-      return await getTikTokRapidApiAccount(rawUsername);
-    } catch (error) {
+    if (provider === "rapidapi") {
       try {
-        const partial = await getTikTokOEmbedAccount(rawUsername);
-        return {
-          ...partial,
-          note: `RapidAPI TikTok belum berhasil dipakai. ${error instanceof Error ? error.message : "Unknown RapidAPI TikTok error."} Profil publik tetap diambil dari TikTok.`
-        };
-      } catch (oembedError) {
-        const message = error instanceof Error ? error.message : "Unknown RapidAPI TikTok error.";
-        const fallbackMessage =
-          oembedError instanceof Error ? oembedError.message : "Unknown TikTok fallback error.";
-        return buildDemoAccount("tiktok", rawUsername, `Fallback demo aktif. ${message} ${fallbackMessage}`);
+        return await getTikTokRapidApiAccount(rawUsername);
+      } catch (error) {
+        try {
+          const partial = await getTikTokOEmbedAccount(rawUsername);
+          return {
+            ...partial,
+            note: `RapidAPI TikTok belum berhasil dipakai. ${error instanceof Error ? error.message : "Unknown RapidAPI TikTok error."} Profil publik tetap diambil dari TikTok.`
+          };
+        } catch (oembedError) {
+          const message = error instanceof Error ? error.message : "Unknown RapidAPI TikTok error.";
+          const fallbackMessage =
+            oembedError instanceof Error ? oembedError.message : "Unknown TikTok fallback error.";
+          return buildDemoAccount("tiktok", rawUsername, `Fallback demo aktif. ${message} ${fallbackMessage}`);
+        }
       }
     }
-  }
 
-  if (provider === "tikapi") {
-    try {
-      return await getTikApiAccount(rawUsername);
-    } catch (error) {
+    if (provider === "tikapi") {
       try {
-        const partial = await getTikTokOEmbedAccount(rawUsername);
-        return {
-          ...partial,
-          note: `TikAPI belum berhasil dipakai. ${error instanceof Error ? error.message : "Unknown TikAPI error."} Profil publik tetap diambil dari TikTok.`
-        };
-      } catch (oembedError) {
-        const message = error instanceof Error ? error.message : "Unknown TikAPI error.";
-        const fallbackMessage =
-          oembedError instanceof Error ? oembedError.message : "Unknown TikTok fallback error.";
-        return buildDemoAccount("tiktok", rawUsername, `Fallback demo aktif. ${message} ${fallbackMessage}`);
+        return await getTikApiAccount(rawUsername);
+      } catch (error) {
+        try {
+          const partial = await getTikTokOEmbedAccount(rawUsername);
+          return {
+            ...partial,
+            note: `TikAPI belum berhasil dipakai. ${error instanceof Error ? error.message : "Unknown TikAPI error."} Profil publik tetap diambil dari TikTok.`
+          };
+        } catch (oembedError) {
+          const message = error instanceof Error ? error.message : "Unknown TikAPI error.";
+          const fallbackMessage =
+            oembedError instanceof Error ? oembedError.message : "Unknown TikTok fallback error.";
+          return buildDemoAccount("tiktok", rawUsername, `Fallback demo aktif. ${message} ${fallbackMessage}`);
+        }
       }
     }
-  }
 
-  if (proxyUrl && proxyToken) {
-    return getProxyBackedAccount("tiktok", rawUsername, {
-      urlEnv: "TIKTOK_PROXY_URL",
-      tokenEnv: "TIKTOK_PROXY_TOKEN",
-      label: "TikTok proxy"
-    });
-  }
+    if (proxyUrl && proxyToken) {
+      return getProxyBackedAccount("tiktok", rawUsername, {
+        urlEnv: "TIKTOK_PROXY_URL",
+        tokenEnv: "TIKTOK_PROXY_TOKEN",
+        label: "TikTok proxy"
+      });
+    }
 
-  try {
-    return await getTikTokOEmbedAccount(rawUsername);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : "Unknown TikTok provider error.";
-    return buildDemoAccount("tiktok", rawUsername, `Fallback demo aktif. ${message}`);
-  }
+    try {
+      return await getTikTokOEmbedAccount(rawUsername);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Unknown TikTok provider error.";
+      return buildDemoAccount("tiktok", rawUsername, `Fallback demo aktif. ${message}`);
+    }
+  });
 }
 
 export async function getInstagramAccount(rawUsername: string): Promise<SocialAccount> {
-  const username = sanitizeInput(rawUsername, "instagram");
-  const rapidApiKey = process.env.RAPIDAPI_KEY?.trim();
-  const rapidApiHost = process.env.INSTAGRAM_RAPIDAPI_HOST?.trim() || "instagram120.p.rapidapi.com";
-  const rapidApiUrl =
-    process.env.INSTAGRAM_RAPIDAPI_URL?.trim() || `https://${rapidApiHost}/api/instagram/posts`;
+  return withAccountCache(buildAccountCacheKey("instagram", rawUsername, "instagram"), async () => {
+    const username = sanitizeInput(rawUsername, "instagram");
+    const rapidApiKey = process.env.RAPIDAPI_KEY?.trim();
+    const rapidApiHost = process.env.INSTAGRAM_RAPIDAPI_HOST?.trim() || "instagram120.p.rapidapi.com";
+    const rapidApiUrl =
+      process.env.INSTAGRAM_RAPIDAPI_URL?.trim() || `https://${rapidApiHost}/api/instagram/posts`;
 
-  if (rapidApiKey) {
-    try {
-      const data = await fetchJson<InstagramRapidApiResponse>(rapidApiUrl, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-rapidapi-host": rapidApiHost,
-          "x-rapidapi-key": rapidApiKey
-        },
-        body: JSON.stringify({
-          username,
-          maxId: ""
-        }),
-        next: { revalidate: 0 }
-      });
+    if (rapidApiKey) {
+      try {
+        const data = await fetchJson<InstagramRapidApiResponse>(rapidApiUrl, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-rapidapi-host": rapidApiHost,
+            "x-rapidapi-key": rapidApiKey
+          },
+          body: JSON.stringify({
+            username,
+            maxId: ""
+          }),
+          next: { revalidate: 0 }
+        });
 
-      const nodes = (data.result?.edges ?? []).flatMap((edge) => (edge.node ? [edge.node] : [])).slice(0, 5);
+        const nodes = (data.result?.edges ?? []).flatMap((edge) => (edge.node ? [edge.node] : [])).slice(0, 5);
 
-      if (nodes.length === 0) {
-        throw new Error("RapidAPI Instagram tidak mengembalikan post.");
-      }
+        if (nodes.length === 0) {
+          throw new Error("RapidAPI Instagram tidak mengembalikan post.");
+        }
 
-      const firstNode = nodes[0];
-      const owner = firstNode.owner ?? firstNode.user;
-      const items = nodes.map((node, index) => {
-        const videoUrl = pickInstagramVideo(node);
-        const imageUrl = pickInstagramImage(node);
+        const firstNode = nodes[0];
+        const owner = firstNode.owner ?? firstNode.user;
+        const items = nodes.map((node, index) => {
+          const videoUrl = pickInstagramVideo(node);
+          const imageUrl = pickInstagramImage(node);
+
+          return {
+            id: node.id ?? node.pk ?? node.code ?? `instagram-${username}-${index}`,
+            title:
+              node.caption?.text?.trim() ||
+              `Instagram post ${index + 1} dari ${owner?.username ?? username}`,
+            views: toNumber(node.view_count ?? node.like_count),
+            publishedAt: toIsoDate(node.taken_at),
+            mediaType: videoUrl ? ("video" as const) : ("image" as const),
+            thumbnailUrl: imageUrl,
+            mediaUrl: videoUrl || imageUrl
+          };
+        });
 
         return {
-          id: node.id ?? node.pk ?? node.code ?? `instagram-${username}-${index}`,
-        title:
-          node.caption?.text?.trim() ||
-          `Instagram post ${index + 1} dari ${owner?.username ?? username}`,
-        views: toNumber(node.view_count ?? node.like_count),
-        publishedAt: toIsoDate(node.taken_at),
-          mediaType: videoUrl ? ("video" as const) : ("image" as const),
-          thumbnailUrl: imageUrl,
-          mediaUrl: videoUrl || imageUrl
+          platform: "instagram",
+          label: PLATFORM_LABELS.instagram,
+          usernameLabel: `@${owner?.username ?? username}`,
+          accountName: owner?.full_name?.trim() || `Instagram ${owner?.username ?? username}`,
+          avatarUrl:
+            owner?.profile_pic_url ||
+            pickInstagramImage(firstNode) ||
+            `https://api.dicebear.com/9.x/shapes/svg?seed=${encodeURIComponent(`instagram-${username}`)}`,
+          totalViews: items.reduce((sum, item) => sum + item.views, 0),
+          items,
+          source: "live",
+          note:
+            "Data Instagram diambil server-side dari RapidAPI. Nilai total memakai akumulasi view_count, dan jika kosong memakai like_count per post."
         };
-      });
-
-      return {
-        platform: "instagram",
-        label: PLATFORM_LABELS.instagram,
-        usernameLabel: `@${owner?.username ?? username}`,
-        accountName: owner?.full_name?.trim() || `Instagram ${owner?.username ?? username}`,
-        avatarUrl:
-          owner?.profile_pic_url ||
-          pickInstagramImage(firstNode) ||
-          `https://api.dicebear.com/9.x/shapes/svg?seed=${encodeURIComponent(`instagram-${username}`)}`,
-        totalViews: items.reduce((sum, item) => sum + item.views, 0),
-        items,
-        source: "live",
-        note:
-          "Data Instagram diambil server-side dari RapidAPI. Nilai total memakai akumulasi view_count, dan jika kosong memakai like_count per post."
-      };
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "Unknown Instagram RapidAPI error.";
-      return buildDemoAccount("instagram", rawUsername, `Fallback demo aktif. ${message}`);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "Unknown Instagram RapidAPI error.";
+        return buildDemoAccount("instagram", rawUsername, `Fallback demo aktif. ${message}`);
+      }
     }
-  }
 
-  return getProxyBackedAccount("instagram", rawUsername, {
-    urlEnv: "INSTAGRAM_PROXY_URL",
-    tokenEnv: "INSTAGRAM_PROXY_TOKEN",
-    label: "Instagram proxy"
+    return getProxyBackedAccount("instagram", rawUsername, {
+      urlEnv: "INSTAGRAM_PROXY_URL",
+      tokenEnv: "INSTAGRAM_PROXY_TOKEN",
+      label: "Instagram proxy"
+    });
   });
 }

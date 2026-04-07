@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState, useTransition } from "react";
-import type { DashboardPayload, SocialAccount } from "@/lib/types";
+import { useMemo, useRef, useState } from "react";
+import type { DashboardAccounts, Platform, SocialAccount } from "@/lib/types";
 
 const INITIAL_INPUTS = {
   youtube: "GoogleDevelopers",
@@ -11,7 +11,11 @@ const INITIAL_INPUTS = {
 
 type PlatformKey = keyof typeof INITIAL_INPUTS;
 
-const REFRESH_INTERVAL_MS = 60_000;
+type PlatformResponse = {
+  refreshedAt: string;
+  platform: PlatformKey;
+  account: SocialAccount;
+};
 
 function formatNumber(value: number) {
   return new Intl.NumberFormat("id-ID").format(value);
@@ -27,6 +31,28 @@ function formatDate(value: string) {
   }).format(new Date(value));
 }
 
+function createIdleAccount(platform: PlatformKey, seed: string): SocialAccount {
+  const label = platform === "youtube" ? "YouTube" : platform === "tiktok" ? "TikTok" : "Instagram";
+
+  return {
+    platform,
+    label,
+    usernameLabel: `@${seed.replace(/^@/, "")}`,
+    accountName: `${label} siap dicari`,
+    avatarUrl: `https://api.dicebear.com/9.x/shapes/svg?seed=${encodeURIComponent(`${platform}-${seed}`)}`,
+    totalViews: 0,
+    items: [],
+    source: "demo",
+    note: "Belum ada request. Masukkan username atau channel lalu klik Cari pada card ini."
+  };
+}
+
+const INITIAL_ACCOUNTS: DashboardAccounts = {
+  youtube: createIdleAccount("youtube", INITIAL_INPUTS.youtube),
+  tiktok: createIdleAccount("tiktok", INITIAL_INPUTS.tiktok),
+  instagram: createIdleAccount("instagram", INITIAL_INPUTS.instagram)
+};
+
 function StatusBadge({
   children,
   variant = "default"
@@ -39,14 +65,14 @@ function StatusBadge({
 
 function getSourceMeta(source: SocialAccount["source"]) {
   if (source === "live") {
-    return { label: "Live via proxy", variant: "success" as const };
+    return { label: "Live data", variant: "success" as const };
   }
 
   if (source === "partial") {
     return { label: "Partial live", variant: "default" as const };
   }
 
-  return { label: "Demo fallback", variant: "warning" as const };
+  return { label: "Siap dicari", variant: "warning" as const };
 }
 
 function SummaryStat({
@@ -89,11 +115,7 @@ function ContentPreview({ account, item }: { account: SocialAccount; item: Socia
 
   return (
     <div className="content-preview">
-      <img
-        className="content-image"
-        src={item.thumbnailUrl ?? item.mediaUrl}
-        alt={item.title}
-      />
+      <img className="content-image" src={item.thumbnailUrl ?? item.mediaUrl} alt={item.title} />
     </div>
   );
 }
@@ -168,12 +190,12 @@ function AccountCard({
         <SummaryStat
           label="Total views"
           value={formatNumber(account.totalViews)}
-          helper="Akumulasi akun"
+          helper={account.items.length > 0 ? "Akumulasi akun" : "Belum dimuat"}
         />
         <SummaryStat
           label="Konten terbaru"
           value={formatNumber(account.items.length)}
-          helper="5 item terakhir"
+          helper={account.items.length > 0 ? "5 item terakhir" : "Menunggu pencarian"}
         />
       </div>
 
@@ -201,75 +223,82 @@ function AccountCard({
 
 export function SocialDashboard() {
   const [inputs, setInputs] = useState(INITIAL_INPUTS);
-  const [query, setQuery] = useState(INITIAL_INPUTS);
-  const [payload, setPayload] = useState<DashboardPayload | null>(null);
+  const [accounts, setAccounts] = useState<DashboardAccounts>(INITIAL_ACCOUNTS);
+  const [lastSync, setLastSync] = useState<string>("");
   const [error, setError] = useState<string>("");
-  const [isPending, startTransition] = useTransition();
-  const intervalRef = useRef<number | null>(null);
+  const [activePlatform, setActivePlatform] = useState<PlatformKey | null>(null);
+  const [loadedPlatforms, setLoadedPlatforms] = useState<Record<PlatformKey, boolean>>({
+    youtube: false,
+    tiktok: false,
+    instagram: false
+  });
+  const searchedValuesRef = useRef<Record<PlatformKey, string>>({ ...INITIAL_INPUTS });
 
-  const accounts = useMemo(() => {
-    if (!payload) {
-      return [];
+  const accountList = useMemo(() => [accounts.youtube, accounts.tiktok, accounts.instagram], [accounts]);
+
+  async function loadPlatform(platform: PlatformKey, value: string, signal?: AbortSignal) {
+    const params = new URLSearchParams({
+      platform,
+      value
+    });
+    const response = await fetch(`/api/proxy/social-stats?${params.toString()}`, {
+      cache: "no-store",
+      signal
+    });
+
+    if (!response.ok) {
+      throw new Error("Gagal mengambil data dashboard.");
     }
 
-    return [payload.accounts.youtube, payload.accounts.tiktok, payload.accounts.instagram];
-  }, [payload]);
-
-  useEffect(() => {
-    const controller = new AbortController();
-
-    async function load(signal: AbortSignal) {
-      try {
-        setError("");
-        const params = new URLSearchParams(query);
-        const response = await fetch(`/api/proxy/social-stats?${params.toString()}`, {
-          cache: "no-store",
-          signal
-        });
-
-        if (!response.ok) {
-          throw new Error("Gagal mengambil data dashboard.");
-        }
-
-        const nextPayload = (await response.json()) as DashboardPayload;
-        setPayload(nextPayload);
-      } catch (loadError) {
-        if (!(loadError instanceof DOMException && loadError.name === "AbortError")) {
-          setError(loadError instanceof Error ? loadError.message : "Terjadi error tidak dikenal.");
-        }
-      }
-    }
-
-    void load(controller.signal);
-
-    intervalRef.current = window.setInterval(() => {
-      void load(controller.signal);
-    }, REFRESH_INTERVAL_MS);
-
-    return () => {
-      controller.abort();
-
-      if (intervalRef.current !== null) {
-        window.clearInterval(intervalRef.current);
-      }
-    };
-  }, [query]);
+    return (await response.json()) as PlatformResponse;
+  }
 
   function updateInput(key: PlatformKey, value: string) {
     setInputs((current) => ({ ...current, [key]: value }));
   }
 
-  function handleCardSearch(platform: PlatformKey) {
-    startTransition(() =>
-      setQuery((current) => ({
-        ...current,
-        [platform]: inputs[platform]
-      }))
-    );
+  async function handleCardSearch(platform: PlatformKey) {
+    setActivePlatform(platform);
+
+    try {
+      setError("");
+      const value = inputs[platform];
+      const result = await loadPlatform(platform, value);
+
+      searchedValuesRef.current[platform] = value;
+      setAccounts((current) => ({ ...current, [platform]: result.account }));
+      setLoadedPlatforms((current) => ({ ...current, [platform]: true }));
+      setLastSync(result.refreshedAt);
+    } catch (loadError) {
+      setError(loadError instanceof Error ? loadError.message : "Terjadi error tidak dikenal.");
+    } finally {
+      setActivePlatform(null);
+    }
   }
 
-  function handleRefresh() {
-    startTransition(() => setQuery((current) => ({ ...current })));
+  async function handleRefresh() {
+    const targets = (Object.keys(loadedPlatforms) as PlatformKey[]).filter((platform) => loadedPlatforms[platform]);
+
+    if (targets.length === 0) {
+      return;
+    }
+
+    setActivePlatform("youtube");
+
+    try {
+      setError("");
+
+      for (const platform of targets) {
+        setActivePlatform(platform);
+        const result = await loadPlatform(platform, searchedValuesRef.current[platform]);
+        setAccounts((current) => ({ ...current, [platform]: result.account }));
+        setLastSync(result.refreshedAt);
+      }
+    } catch (loadError) {
+      setError(loadError instanceof Error ? loadError.message : "Terjadi error tidak dikenal.");
+    } finally {
+      setActivePlatform(null);
+    }
   }
 
   return (
@@ -277,22 +306,27 @@ export function SocialDashboard() {
       <section className="hero">
         <div className="hero-copy">
           <h1>Pantau views sosial media dari satu antarmuka yang sama.</h1>
+          <p className="hero-text">
+            Halaman tidak lagi menembak provider saat pertama dibuka. Setiap card mencari datanya
+            sendiri hanya saat Anda klik tombol cari, dan hasil yang sama akan dipakai ulang dari
+            cache server-side selama beberapa menit.
+          </p>
         </div>
       </section>
 
       <section className="meta-strip">
         <div>
           <span>Status</span>
-          <strong>{isPending ? "Memuat..." : "Aktif"}</strong>
+          <strong>{activePlatform ? `Memuat ${accounts[activePlatform].label}...` : "Siap"}</strong>
         </div>
         <div>
-          <span>Mode akses</span>
-          <strong>Server proxy</strong>
+          <span>Last sync</span>
+          <strong>{lastSync ? formatDate(lastSync) : "Belum ada request"}</strong>
         </div>
         <div>
           <span>Aksi</span>
-          <button type="button" className="meta-refresh" onClick={handleRefresh} disabled={isPending}>
-            Refresh Semua
+          <button type="button" className="meta-refresh" onClick={handleRefresh} disabled={activePlatform !== null}>
+            Refresh Yang Sudah Dicari
           </button>
         </div>
       </section>
@@ -300,14 +334,14 @@ export function SocialDashboard() {
       {error ? <p className="error-banner">{error}</p> : null}
 
       <section className="dashboard-grid">
-        {accounts.map((account) => (
+        {accountList.map((account) => (
           <AccountCard
             key={account.platform}
             account={account}
             value={inputs[account.platform]}
             onChange={(value) => updateInput(account.platform, value)}
-            onSearch={() => handleCardSearch(account.platform)}
-            isPending={isPending}
+            onSearch={() => void handleCardSearch(account.platform)}
+            isPending={activePlatform === account.platform}
           />
         ))}
       </section>

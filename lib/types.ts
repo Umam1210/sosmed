@@ -22,11 +22,13 @@ export type SocialAccount = {
   note: string;
 };
 
+export type DashboardAccounts = {
+  youtube: SocialAccount;
+  tiktok: SocialAccount;
+  instagram: SocialAccount;
+};
+
 export type DashboardPayload = {
   refreshedAt: string;
-  accounts: {
-    youtube: SocialAccount;
-    tiktok: SocialAccount;
-    instagram: SocialAccount;
-  };
+  accounts: DashboardAccounts;
 };
