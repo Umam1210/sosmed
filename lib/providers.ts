@@ -8,6 +8,20 @@ const PLATFORM_LABELS: Record<Platform, string> = {
 
 const ACCOUNT_CACHE_TTL_MS = 5 * 60 * 1000;
 const accountCache = new Map<string, { expiresAt: number; value: SocialAccount }>();
+const PROVIDER_RETRY_LIMIT = 2;
+const DEFAULT_RETRY_AFTER_MS = 1_500;
+
+class ProviderHttpError extends Error {
+  status: number;
+  retryAfterMs?: number;
+
+  constructor(message: string, status: number, retryAfterMs?: number) {
+    super(message);
+    this.name = "ProviderHttpError";
+    this.status = status;
+    this.retryAfterMs = retryAfterMs;
+  }
+}
 
 function sanitizeInput(value: string | undefined, fallback: string) {
   const cleaned = (value ?? "").replace(/^@/, "").trim();
@@ -78,28 +92,63 @@ function buildDemoAccount(platform: Platform, rawUsername: string, note?: string
     source: "demo",
     note:
       note ??
-      "Proxy provider belum diatur. Dashboard memakai data demo agar alur UI dan refresh tetap berjalan."
+      "Proxy provider belum diatur. Dashboard memakai data demo agar alur UI, loading state, dan refresh tetap berjalan."
   };
 }
 
 async function fetchJson<T>(url: URL | string, init?: RequestInit): Promise<T> {
-  const response = await fetch(url, init);
+  for (let attempt = 0; attempt <= PROVIDER_RETRY_LIMIT; attempt += 1) {
+    const response = await fetch(url, init);
 
-  if (!response.ok) {
-    throw new Error(`Request gagal: ${response.status}`);
+    if (!response.ok) {
+      const retryAfterHeader = response.headers.get("retry-after");
+      const parsedRetryAfter = retryAfterHeader ? Number(retryAfterHeader) : Number.NaN;
+      const retryAfterMs = Number.isFinite(parsedRetryAfter) ? parsedRetryAfter * 1000 : undefined;
+      const canRetry =
+        (response.status === 429 || response.status >= 500) && attempt < PROVIDER_RETRY_LIMIT;
+
+      if (canRetry) {
+        await wait(retryAfterMs ?? DEFAULT_RETRY_AFTER_MS * (attempt + 1));
+        continue;
+      }
+
+      throw new ProviderHttpError(`Request gagal: ${response.status}`, response.status, retryAfterMs);
+    }
+
+    const text = await response.text();
+
+    if (!text.trim()) {
+      throw new Error("Provider mengembalikan respons kosong.");
+    }
+
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      throw new Error("Provider mengembalikan JSON yang tidak valid.");
+    }
   }
 
-  const text = await response.text();
+  throw new Error("Provider tidak dapat dihubungi setelah beberapa percobaan.");
+}
 
-  if (!text.trim()) {
-    throw new Error("Provider mengembalikan respons kosong.");
+function wait(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function describeProviderError(error: unknown, providerLabel: string) {
+  if (error instanceof ProviderHttpError && error.status === 429) {
+    const retryInfo = error.retryAfterMs
+      ? ` Coba lagi dalam sekitar ${Math.ceil(error.retryAfterMs / 1000)} detik.`
+      : "";
+
+    return `Rate limit ${providerLabel} sedang aktif.${retryInfo}`;
   }
 
-  try {
-    return JSON.parse(text) as T;
-  } catch {
-    throw new Error("Provider mengembalikan JSON yang tidak valid.");
+  if (error instanceof ProviderHttpError && error.status >= 500) {
+    return `${providerLabel} sedang bermasalah di sisi server.`;
   }
+
+  return error instanceof Error ? error.message : `Unknown ${providerLabel} provider error.`;
 }
 
 async function resolveYouTubeChannelId(query: string, apiKey: string) {
@@ -488,7 +537,7 @@ async function getProxyBackedAccount(
       note: `Data ${PLATFORM_LABELS[platform]} diteruskan lewat proxy server-side.`
     };
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Unknown provider error.";
+    const message = describeProviderError(error, env.label);
     return buildDemoAccount(platform, username, `Fallback demo aktif. ${message}`);
   }
 }
@@ -681,7 +730,7 @@ export async function getYouTubeAccount(rawChannel: string): Promise<SocialAccou
     try {
       return await getYouTubeLiveAccount(rawChannel);
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Unknown YouTube provider error.";
+      const message = describeProviderError(error, "YouTube");
       return buildDemoAccount("youtube", rawChannel, `Fallback demo aktif. ${message}`);
     }
   });
@@ -701,12 +750,11 @@ export async function getTikTokAccount(rawUsername: string): Promise<SocialAccou
           const partial = await getTikTokOEmbedAccount(rawUsername);
           return {
             ...partial,
-            note: `RapidAPI TikTok belum berhasil dipakai. ${error instanceof Error ? error.message : "Unknown RapidAPI TikTok error."} Profil publik tetap diambil dari TikTok.`
+            note: `RapidAPI TikTok belum berhasil dipakai. ${describeProviderError(error, "RapidAPI TikTok")} Profil publik tetap diambil dari TikTok.`
           };
         } catch (oembedError) {
-          const message = error instanceof Error ? error.message : "Unknown RapidAPI TikTok error.";
-          const fallbackMessage =
-            oembedError instanceof Error ? oembedError.message : "Unknown TikTok fallback error.";
+          const message = describeProviderError(error, "RapidAPI TikTok");
+          const fallbackMessage = describeProviderError(oembedError, "TikTok fallback");
           return buildDemoAccount("tiktok", rawUsername, `Fallback demo aktif. ${message} ${fallbackMessage}`);
         }
       }
@@ -720,12 +768,11 @@ export async function getTikTokAccount(rawUsername: string): Promise<SocialAccou
           const partial = await getTikTokOEmbedAccount(rawUsername);
           return {
             ...partial,
-            note: `TikAPI belum berhasil dipakai. ${error instanceof Error ? error.message : "Unknown TikAPI error."} Profil publik tetap diambil dari TikTok.`
+            note: `TikAPI belum berhasil dipakai. ${describeProviderError(error, "TikAPI")} Profil publik tetap diambil dari TikTok.`
           };
         } catch (oembedError) {
-          const message = error instanceof Error ? error.message : "Unknown TikAPI error.";
-          const fallbackMessage =
-            oembedError instanceof Error ? oembedError.message : "Unknown TikTok fallback error.";
+          const message = describeProviderError(error, "TikAPI");
+          const fallbackMessage = describeProviderError(oembedError, "TikTok fallback");
           return buildDemoAccount("tiktok", rawUsername, `Fallback demo aktif. ${message} ${fallbackMessage}`);
         }
       }
@@ -742,7 +789,7 @@ export async function getTikTokAccount(rawUsername: string): Promise<SocialAccou
     try {
       return await getTikTokOEmbedAccount(rawUsername);
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Unknown TikTok provider error.";
+      const message = describeProviderError(error, "TikTok");
       return buildDemoAccount("tiktok", rawUsername, `Fallback demo aktif. ${message}`);
     }
   });
@@ -813,7 +860,7 @@ export async function getInstagramAccount(rawUsername: string): Promise<SocialAc
             "Data Instagram diambil server-side dari RapidAPI. Nilai total memakai akumulasi view_count, dan jika kosong memakai like_count per post."
         };
       } catch (error) {
-        const message = error instanceof Error ? error.message : "Unknown Instagram RapidAPI error.";
+        const message = describeProviderError(error, "Instagram RapidAPI");
         return buildDemoAccount("instagram", rawUsername, `Fallback demo aktif. ${message}`);
       }
     }

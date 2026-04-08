@@ -179,12 +179,20 @@ function AccountCard({
             value={value}
             onChange={(event) => onChange(event.target.value)}
             placeholder={getSearchPlaceholder(account.platform)}
+            disabled={isPending}
           />
         </label>
         <button type="button" onClick={onSearch} disabled={isPending}>
-          Cari {account.label}
+          {isPending ? `Memuat ${account.label}...` : `Cari ${account.label}`}
         </button>
       </div>
+
+      {isPending ? (
+        <div className="loading-banner" aria-live="polite">
+          <span className="loading-spinner" aria-hidden="true" />
+          <span>Mengambil data terbaru sambil menjaga request tetap hemat kuota.</span>
+        </div>
+      ) : null}
 
       <div className="stats-grid">
         <SummaryStat
@@ -202,20 +210,35 @@ function AccountCard({
       {account.note ? <p className="note">{account.note}</p> : null}
 
       <div className="content-list">
-        {account.items.map((item, index) => (
-          <article className="content-item" key={item.id}>
-            <div className="content-rank">{String(index + 1).padStart(2, "0")}</div>
-            <ContentPreview account={account} item={item} />
-            <div className="content-body">
-              <h3 className="line-clamp-3">{item.title}</h3>
-              <p>{formatDate(item.publishedAt)}</p>
-            </div>
-            <div className="content-metrics">
-              <strong>{formatNumber(item.views)}</strong>
-              <span>views</span>
-            </div>
-          </article>
-        ))}
+        {isPending && account.items.length === 0
+          ? Array.from({ length: 3 }, (_, index) => (
+              <article className="content-item content-item-skeleton" key={`${account.platform}-skeleton-${index}`}>
+                <div className="content-rank skeleton-block" />
+                <div className="content-preview skeleton-block" />
+                <div className="content-body">
+                  <div className="skeleton-line skeleton-line-title" />
+                  <div className="skeleton-line skeleton-line-text" />
+                </div>
+                <div className="content-metrics">
+                  <div className="skeleton-line skeleton-line-metric" />
+                  <div className="skeleton-line skeleton-line-text" />
+                </div>
+              </article>
+            ))
+          : account.items.map((item, index) => (
+              <article className="content-item" key={item.id}>
+                <div className="content-rank">{String(index + 1).padStart(2, "0")}</div>
+                <ContentPreview account={account} item={item} />
+                <div className="content-body">
+                  <h3 className="line-clamp-3">{item.title}</h3>
+                  <p>{formatDate(item.publishedAt)}</p>
+                </div>
+                <div className="content-metrics">
+                  <strong>{formatNumber(item.views)}</strong>
+                  <span>views</span>
+                </div>
+              </article>
+            ))}
       </div>
     </section>
   );
@@ -226,13 +249,18 @@ export function SocialDashboard() {
   const [accounts, setAccounts] = useState<DashboardAccounts>(INITIAL_ACCOUNTS);
   const [lastSync, setLastSync] = useState<string>("");
   const [error, setError] = useState<string>("");
-  const [activePlatform, setActivePlatform] = useState<PlatformKey | null>(null);
+  const [pendingPlatforms, setPendingPlatforms] = useState<Record<PlatformKey, boolean>>({
+    youtube: false,
+    tiktok: false,
+    instagram: false
+  });
   const [loadedPlatforms, setLoadedPlatforms] = useState<Record<PlatformKey, boolean>>({
     youtube: false,
     tiktok: false,
     instagram: false
   });
   const searchedValuesRef = useRef<Record<PlatformKey, string>>({ ...INITIAL_INPUTS });
+  const requestControllersRef = useRef<Partial<Record<PlatformKey, AbortController>>>({});
 
   const accountList = useMemo(() => [accounts.youtube, accounts.tiktok, accounts.instagram], [accounts]);
 
@@ -257,22 +285,41 @@ export function SocialDashboard() {
     setInputs((current) => ({ ...current, [key]: value }));
   }
 
+  function setPlatformPending(platform: PlatformKey, isPending: boolean) {
+    setPendingPlatforms((current) => ({ ...current, [platform]: isPending }));
+  }
+
   async function handleCardSearch(platform: PlatformKey) {
-    setActivePlatform(platform);
+    if (pendingPlatforms[platform]) {
+      return;
+    }
+
+    requestControllersRef.current[platform]?.abort();
+    const controller = new AbortController();
+    requestControllersRef.current[platform] = controller;
+    setPlatformPending(platform, true);
 
     try {
       setError("");
       const value = inputs[platform];
-      const result = await loadPlatform(platform, value);
+      const result = await loadPlatform(platform, value, controller.signal);
 
       searchedValuesRef.current[platform] = value;
       setAccounts((current) => ({ ...current, [platform]: result.account }));
       setLoadedPlatforms((current) => ({ ...current, [platform]: true }));
       setLastSync(result.refreshedAt);
     } catch (loadError) {
+      if (loadError instanceof DOMException && loadError.name === "AbortError") {
+        return;
+      }
+
       setError(loadError instanceof Error ? loadError.message : "Terjadi error tidak dikenal.");
     } finally {
-      setActivePlatform(null);
+      if (requestControllersRef.current[platform] === controller) {
+        delete requestControllersRef.current[platform];
+      }
+
+      setPlatformPending(platform, false);
     }
   }
 
@@ -283,21 +330,34 @@ export function SocialDashboard() {
       return;
     }
 
-    setActivePlatform("youtube");
-
     try {
       setError("");
 
       for (const platform of targets) {
-        setActivePlatform(platform);
-        const result = await loadPlatform(platform, searchedValuesRef.current[platform]);
+        requestControllersRef.current[platform]?.abort();
+        const controller = new AbortController();
+        requestControllersRef.current[platform] = controller;
+        setPlatformPending(platform, true);
+
+        const result = await loadPlatform(platform, searchedValuesRef.current[platform], controller.signal);
         setAccounts((current) => ({ ...current, [platform]: result.account }));
         setLastSync(result.refreshedAt);
+
+        if (requestControllersRef.current[platform] === controller) {
+          delete requestControllersRef.current[platform];
+        }
+
+        setPlatformPending(platform, false);
       }
     } catch (loadError) {
-      setError(loadError instanceof Error ? loadError.message : "Terjadi error tidak dikenal.");
-    } finally {
-      setActivePlatform(null);
+      if (!(loadError instanceof DOMException && loadError.name === "AbortError")) {
+        setError(loadError instanceof Error ? loadError.message : "Terjadi error tidak dikenal.");
+      }
+
+      for (const platform of targets) {
+        delete requestControllersRef.current[platform];
+        setPlatformPending(platform, false);
+      }
     }
   }
 
@@ -318,7 +378,7 @@ export function SocialDashboard() {
             value={inputs[account.platform]}
             onChange={(value) => updateInput(account.platform, value)}
             onSearch={() => void handleCardSearch(account.platform)}
-            isPending={activePlatform === account.platform}
+            isPending={pendingPlatforms[account.platform]}
           />
         ))}
       </section>
