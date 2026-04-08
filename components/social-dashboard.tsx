@@ -306,31 +306,8 @@ export function SocialDashboard() {
       <section className="hero">
         <div className="hero-copy">
           <h1>Pantau views sosial media dari satu antarmuka yang sama.</h1>
-          <p className="hero-text">
-            Halaman tidak lagi menembak provider saat pertama dibuka. Setiap card mencari datanya
-            sendiri hanya saat Anda klik tombol cari, dan hasil yang sama akan dipakai ulang dari
-            cache server-side selama beberapa menit.
-          </p>
         </div>
       </section>
-
-      <section className="meta-strip">
-        <div>
-          <span>Status</span>
-          <strong>{activePlatform ? `Memuat ${accounts[activePlatform].label}...` : "Siap"}</strong>
-        </div>
-        <div>
-          <span>Last sync</span>
-          <strong>{lastSync ? formatDate(lastSync) : "Belum ada request"}</strong>
-        </div>
-        <div>
-          <span>Aksi</span>
-          <button type="button" className="meta-refresh" onClick={handleRefresh} disabled={activePlatform !== null}>
-            Refresh Yang Sudah Dicari
-          </button>
-        </div>
-      </section>
-
       {error ? <p className="error-banner">{error}</p> : null}
 
       <section className="dashboard-grid">
